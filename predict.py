@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 from xgboost import XGBRegressor
 
+import predict2   # explanations, gap filler, file holidays, fine-tuning
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
@@ -173,6 +175,32 @@ def store_exists(store_id):
 
 
 # ---------------------------------------------------------------------------
+# A "series" is one store's daily sales on a continuous calendar. A Rossmann
+# store (history.json) and a file the user uploads (upload_data.py) are both
+# turned into this same shape, so the rest of the module treats them alike:
+#   first_date, num_days, sales (np.array, 0 = closed / no data),
+#   promo, school, state_holiday (one character per day), closed_on_sunday
+# ---------------------------------------------------------------------------
+def series_for_store(store_id):
+    h = _load_history()
+    s = h["stores"][store_id]
+    return {
+        "first_date": h["first_date"],
+        "num_days": h["num_days"],
+        "sales": s["sales"],
+        "promo": s["promo"],
+        "school": s["school"],
+        "state_holiday": s["state_holiday"],
+        "closed_on_sunday": s["closed_on_sunday"],
+        "label": f"store {store_id}",
+    }
+
+
+def _series_last_date(series):
+    return series["first_date"] + timedelta(days=series["num_days"] - 1)
+
+
+# ---------------------------------------------------------------------------
 # Training / model cache
 # ---------------------------------------------------------------------------
 def _train_model():
@@ -239,8 +267,14 @@ def _get_model():
 # ---------------------------------------------------------------------------
 # Store profile: the fixed facts about the store being forecast
 # ---------------------------------------------------------------------------
-def _make_profile(store_id, store_type, competition_distance):
-    """Real store facts when a store is chosen, dashboard values otherwise."""
+def _make_profile(store_id, store_type, competition_distance, upload_series=None):
+    """Real store facts when a store is chosen, dashboard values otherwise.
+    For an uploaded file the dashboard values are used too, but whether the
+    store opens on Sundays comes from the file itself."""
+    if upload_series is not None:
+        profile = _make_profile(None, store_type, competition_distance)
+        profile["closed_on_sunday"] = upload_series["closed_on_sunday"]
+        return profile
     if store_id is not None:
         s = _load_history()["stores"][store_id]
         return {
@@ -317,19 +351,18 @@ def _build_day_features(d, promo, promo2, state_holiday_raw, school_holiday,
     }
 
 
-def _predict_one_day(feature_dict):
+def _predict_one_day(feature_dict, model=None):
     row = pd.DataFrame([feature_dict])[FEATURE_ORDER]
-    return float(max(_get_model().predict(row)[0], 0.0))
+    return float(max((model or _get_model()).predict(row)[0], 0.0))
 
 
 # ---------------------------------------------------------------------------
 # History seeding: the last 30 trading days before the forecast starts
 # ---------------------------------------------------------------------------
-def _seed_from_store(store_id, start_date):
+def _seed_from_series(series, start_date):
     """Last 30 open-day sales before start_date, oldest first (None if none)."""
-    h = _load_history()
-    sales = h["stores"][store_id]["sales"]
-    end_idx = min((start_date - h["first_date"]).days, h["num_days"])  # exclusive
+    sales = series["sales"]
+    end_idx = min((start_date - series["first_date"]).days, series["num_days"])  # exclusive
     if end_idx <= 0:
         return None
     open_sales = [v for v in sales[:end_idx] if v > 0]
@@ -369,7 +402,7 @@ def _pad_seed(open_sales):
 def _generate_track(start_date, num_days, profile, seed, promo_dates, promo2,
                     state_dates, state_holiday_label, school_dates,
                     closed_dates=None, state_by_date=None, school_by_date=None,
-                    promo_flags_by_date=None):
+                    promo_flags_by_date=None, model=None):
     """Forecast num_days, feeding each prediction into the next day's lags.
 
     promo_dates / state_dates / school_dates are the days (datetime.date) the
@@ -378,9 +411,13 @@ def _generate_track(start_date, num_days, profile, seed, promo_dates, promo2,
 
     closed_dates / state_by_date / school_by_date / promo_flags_by_date replace
     those choices with the real calendar, to replay a past period in a backtest.
+
+    Returns (results, features): features[i] is the exact input row the model
+    saw for day i (None on a closed day), kept so the day can be explained.
     """
     history = list(seed) if seed is not None else [SEED_SALES] * 30
     results = []
+    features_used = []
 
     for i in range(num_days):
         d = start_date + timedelta(days=i)
@@ -392,6 +429,7 @@ def _generate_track(start_date, num_days, profile, seed, promo_dates, promo2,
 
         if closed:
             results.append({"date": d.strftime("%Y-%m-%d"), "predicted_sales": 0.0, "closed": True})
+            features_used.append(None)
             continue
 
         if promo_flags_by_date is not None:
@@ -412,68 +450,64 @@ def _generate_track(start_date, num_days, profile, seed, promo_dates, promo2,
             lag_7=history[-7], lag_14=history[-14], lag_30=history[-30],
             rolling_7=float(np.mean(history[-7:])), rolling_30=float(np.mean(history[-30:])),
         )
-        predicted = _predict_one_day(features)
+        predicted = _predict_one_day(features, model)
         results.append({"date": d.strftime("%Y-%m-%d"), "predicted_sales": round(predicted, 2), "closed": False})
+        features_used.append(features)
 
         history.append(predicted)
         history.pop(0)
 
-    return results
+    return results, features_used
 
 
 # ---------------------------------------------------------------------------
 # Real conditions and accuracy metrics
 # ---------------------------------------------------------------------------
-def _window_slice(store_id, start_date, num_days):
-    """Index range of the window inside the stored history, or None if the
-    window is not fully inside the data."""
-    h = _load_history()
-    start_idx = (start_date - h["first_date"]).days
+def _window_slice(series, start_date, num_days):
+    """Index range of the window inside the series, or None if the window is
+    not fully inside the data."""
+    start_idx = (start_date - series["first_date"]).days
     end_idx = start_idx + num_days  # exclusive
-    if start_idx < 0 or end_idx > h["num_days"]:
+    if start_idx < 0 or end_idx > series["num_days"]:
         return None
     return start_idx, end_idx
 
 
-def _real_conditions(store_id, start_date, num_days):
+def _real_conditions(series, start_date, num_days):
     """Real promo / holiday / closed-day calendar for the window."""
-    h = _load_history()
-    s = h["stores"][store_id]
-    start_idx, end_idx = _window_slice(store_id, start_date, num_days)
+    start_idx, end_idx = _window_slice(series, start_date, num_days)
     closed, promo, state, school = set(), {}, {}, {}
     for idx in range(start_idx, end_idx):
-        d = h["first_date"] + timedelta(days=idx)
-        if s["sales"][idx] <= 0:
+        d = series["first_date"] + timedelta(days=idx)
+        if series["sales"][idx] <= 0:
             closed.add(d)
-        promo[d] = int(s["promo"][idx])
-        state[d] = s["state_holiday"][idx]
-        school[d] = int(s["school"][idx])
+        promo[d] = int(series["promo"][idx])
+        state[d] = series["state_holiday"][idx]
+        school[d] = int(series["school"][idx])
     return closed, promo, state, school
 
 
-def _actual_series(store_id, start_date, num_days):
+def _actual_series(series, start_date, num_days):
     """Actual daily sales inside the data for the window (None for closed)."""
-    h = _load_history()
-    sales = h["stores"][store_id]["sales"]
+    sales = series["sales"]
     out = []
     for i in range(num_days):
         d = start_date + timedelta(days=i)
-        idx = (d - h["first_date"]).days
-        if 0 <= idx < h["num_days"]:
+        idx = (d - series["first_date"]).days
+        if 0 <= idx < series["num_days"]:
             out.append({"date": d.strftime("%Y-%m-%d"),
                         "sales": float(sales[idx]) if sales[idx] > 0 else None})
     return out
 
 
-def _seasonal_naive(store_id, start_date, num_days):
+def _seasonal_naive(series, start_date, num_days):
     """Naive forecast: repeat the last observed week (same weekday)."""
-    h = _load_history()
-    sales = h["stores"][store_id]["sales"]
-    start_idx = (start_date - h["first_date"]).days
+    sales = series["sales"]
+    start_idx = (start_date - series["first_date"]).days
     out = []
     for i in range(num_days):
         src = start_idx - 7 + (i % 7)
-        out.append(float(sales[src]) if 0 <= src < h["num_days"] and sales[src] > 0 else None)
+        out.append(float(sales[src]) if 0 <= src < series["num_days"] and sales[src] > 0 else None)
     return out
 
 
@@ -522,16 +556,23 @@ def generate_forecast(
     recent_avg_7=None,
     recent_avg_30=None,
     replay_actual=False,
+    upload_series=None,
+    model=None,
 ):
-    """Return scenario + baseline tracks, summary and (for a chosen store) the
-    real history, the actual sales for the window and accuracy metrics.
+    """Return scenario + baseline tracks, summary and (for a chosen store or an
+    uploaded file) the real history, the actual sales for the window and
+    accuracy metrics. Every open forecast day carries a 'why' explanation.
 
     store_id        - Rossmann store 1-1115: real history, real store facts
+    upload_series   - a cleaned sales file from upload_data.py (same shape as
+                      series_for_store); store facts come from the dashboard
     recent_avg_7    - average daily sales of the last 7 days (no store_id)
     recent_avg_30   - average daily sales of the last 30 days (no store_id)
     replay_actual   - with a store whose window is inside the data, forecast
                       under the REAL promo/holiday/closed calendar so the
                       result can be scored against the real sales
+    model           - a fine-tuned model to use instead of the Rossmann model
+                      (see fine_tune); None uses the Rossmann model
     """
     if start_date is None:
         start_date = (datetime.now() + timedelta(days=1)).date()
@@ -539,46 +580,74 @@ def generate_forecast(
     state_holiday_dates = set(state_holiday_dates or [])
     school_holiday_dates = set(school_holiday_dates or [])
 
-    profile = _make_profile(store_id, store_type, competition_distance)
+    profile = _make_profile(store_id, store_type, competition_distance, upload_series)
+
+    series = None
+    if store_id is not None:
+        series = series_for_store(store_id)
+    elif upload_series is not None:
+        series = upload_series
 
     seed, seed_source = None, "chain average (no history)"
-    if store_id is not None:
-        seed = _seed_from_store(store_id, start_date)
+    if series is not None:
+        seed = _seed_from_series(series, start_date)
         if seed is not None:
-            seed_source = f"store {store_id} history"
+            seed_source = f"{series['label']} history"
     else:
         seed = _seed_from_averages(recent_avg_7, recent_avg_30)
         if seed is not None:
             seed_source = "your recent average sales"
 
-    replay_used = bool(replay_actual and store_id is not None
-                       and _window_slice(store_id, start_date, forecast_period_days) is not None)
+    replay_used = bool(replay_actual and series is not None
+                       and _window_slice(series, start_date, forecast_period_days) is not None)
 
     if replay_used:
-        closed, promo_flags, state_map, school_map = _real_conditions(store_id, start_date, forecast_period_days)
-        scenario = _generate_track(
+        closed, promo_flags, state_map, school_map = _real_conditions(series, start_date, forecast_period_days)
+        scenario, scenario_features = _generate_track(
             start_date, forecast_period_days, profile, seed, set(), promo2,
             set(), "None", set(), closed_dates=closed, state_by_date=state_map,
-            school_by_date=school_map, promo_flags_by_date=promo_flags)
+            school_by_date=school_map, promo_flags_by_date=promo_flags, model=model)
+        state_label_by_date = {}
+        for d, v in state_map.items():
+            if v != "0":
+                state_label_by_date[d.strftime("%Y-%m-%d")] = predict2.series_holiday_name(
+                    series, (d - series["first_date"]).days)
     else:
-        scenario = _generate_track(
+        # The holiday the user picked: a Rossmann type, or a holiday from their file
+        state_raw, holiday_closed = predict2.resolve_holiday(state_holiday_label, series)
+        window = [start_date + timedelta(days=i) for i in range(forecast_period_days)]
+        closed_days = None
+        if holiday_closed and state_holiday_dates:
+            # The file shows this store usually closes on this holiday
+            closed_days = {d for d in window
+                           if (profile["closed_on_sunday"] and d.isoweekday() == 7)
+                           or d in state_holiday_dates}
+        scenario, scenario_features = _generate_track(
             start_date, forecast_period_days, profile, seed, promo_dates, promo2,
-            state_holiday_dates, state_holiday_label, school_holiday_dates)
+            set(), "None", school_holiday_dates, closed_dates=closed_days,
+            state_by_date={d: state_raw for d in state_holiday_dates}, model=model)
+        state_label_by_date = {d.strftime("%Y-%m-%d"): state_holiday_label for d in state_holiday_dates}
 
     # Baseline: normal conditions (no promo, no campaign, no holiday)
-    baseline = _generate_track(
-        start_date, forecast_period_days, profile, seed, set(), 0, set(), "None", set())
+    baseline, _ = _generate_track(
+        start_date, forecast_period_days, profile, seed, set(), 0, set(), "None", set(), model=model)
+
+    predict2.explain_track(scenario, scenario_features, state_label_by_date, model)
 
     scenario_sales = [d["predicted_sales"] for d in scenario]
     total = round(sum(scenario_sales), 2)
     open_days = sum(1 for d in scenario if not d["closed"])
     peak_index = int(np.argmax(scenario_sales))
+    open_index = [i for i, d in enumerate(scenario) if not d["closed"]]
+    low_index = min(open_index, key=lambda i: scenario_sales[i]) if open_index else peak_index
     summary = {
         "total_predicted_sales": total,
         "average_daily_sales": round(total / open_days, 2) if open_days else 0.0,
         "open_days": open_days,
         "peak_day": f"Day {peak_index + 1}",
         "peak_day_date": scenario[peak_index]["date"],
+        "low_day": f"Day {low_index + 1}",
+        "low_day_date": scenario[low_index]["date"],
     }
 
     result = {
@@ -591,33 +660,53 @@ def generate_forecast(
         "actual": None,
         "metrics": None,
         "store": None,
+        "upload": None,
         "averages": None,
+        "bridge": None,
     }
 
-    if store_id is not None:
-        h = _load_history()
-        s = h["stores"][store_id]
-        result["store"] = {
-            "id": store_id, "store_type": s["store_type"], "assortment": s["assortment"],
-            "competition_distance": s["competition_distance"], "promo2": s["promo2"],
-            "closed_on_sunday": s["closed_on_sunday"],
-        }
-        # Up to 90 days of real history before the forecast starts
-        start_idx = (start_date - h["first_date"]).days
-        # The last 90 days of data before the start (if the start is long after
-        # the data ends, that is simply the last 90 days of the data)
-        hi = min(max(start_idx, 0), h["num_days"])
+    if series is not None:
+        if store_id is not None:
+            s = _load_history()["stores"][store_id]
+            result["store"] = {
+                "id": store_id, "store_type": s["store_type"], "assortment": s["assortment"],
+                "competition_distance": s["competition_distance"], "promo2": s["promo2"],
+                "closed_on_sunday": s["closed_on_sunday"],
+            }
+        else:
+            result["upload"] = {
+                "label": series["label"],
+                "first_date": series["first_date"].isoformat(),
+                "last_date": _series_last_date(series).isoformat(),
+            }
+        stats = predict2.series_stats(series)
+        # Up to 90 days of real history before the forecast starts (if the start
+        # is long after the data ends, that is simply the last 90 days of data)
+        start_idx = (start_date - series["first_date"]).days
+        hi = min(max(start_idx, 0), series["num_days"])
         lo = max(0, hi - 90)
-        result["history"] = [
-            {"date": (h["first_date"] + timedelta(days=i)).strftime("%Y-%m-%d"),
-             "sales": float(s["sales"][i]) if s["sales"][i] > 0 else None}
-            for i in range(lo, hi)
-        ]
-        actual = _actual_series(store_id, start_date, forecast_period_days)
+        history = []
+        for i in range(lo, hi):
+            point = {"date": (series["first_date"] + timedelta(days=i)).strftime("%Y-%m-%d"),
+                     "sales": float(series["sales"][i]) if series["sales"][i] > 0 else None}
+            if point["sales"] is not None and stats is not None:
+                point["why"] = predict2.explain_actual_day(series, stats, i)
+            history.append(point)
+        result["history"] = history
+
+        actual = _actual_series(series, start_date, forecast_period_days)
+        if stats is not None:
+            for point in actual:
+                if point["sales"] is not None:
+                    idx = (date.fromisoformat(point["date"]) - series["first_date"]).days
+                    point["why"] = predict2.explain_actual_day(series, stats, idx)
         result["actual"] = actual or None
         if replay_used and actual:
-            naive = _seasonal_naive(store_id, start_date, forecast_period_days)
+            naive = _seasonal_naive(series, start_date, forecast_period_days)
             result["metrics"] = _compute_metrics(scenario, actual, naive)
+
+        # Chart-only filler between the end of the data and the forecast
+        result["bridge"] = predict2.illustrative_bridge(series, start_date, seed, profile["closed_on_sunday"])
     elif seed is not None:
         # Echo the user's own numbers so the chart can draw them
         result["averages"] = {"avg_7": recent_avg_7, "avg_30": recent_avg_30}

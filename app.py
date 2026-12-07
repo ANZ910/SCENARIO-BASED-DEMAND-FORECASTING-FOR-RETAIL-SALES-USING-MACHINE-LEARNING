@@ -1,10 +1,12 @@
 import re
 from datetime import date, timedelta
 
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, Response, render_template, request, jsonify
 import predict
+import upload_data
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024   # uploads up to 20 MB
 
 MAX_AVERAGE_SALES = 1_000_000   # sanity limit for a typed-in daily average
 
@@ -24,6 +26,48 @@ def stores():
         "last_date": last.isoformat(),
         "train_cutoff": predict.TRAIN_CUTOFF,
     })
+
+
+@app.route("/upload", methods=["POST"])
+def upload():
+    """Read and clean the user's own sales file (CSV, Excel or JSON)."""
+    file = request.files.get("file")
+    if file is None or not file.filename:
+        return jsonify({"error": "Choose a file to upload"}), 400
+    try:
+        summary = upload_data.process_upload(file.filename, file.read())
+    except upload_data.UploadError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        app.logger.exception("Upload failed")
+        # Show the technical reason too, so a problem can be traced quickly
+        return jsonify({"error": "The file could not be processed. Check that it has a date and a sales column. "
+                                 f"(Details: {type(e).__name__}: {e})"}), 400
+    return jsonify(summary)
+
+
+@app.route("/upload/<upload_id>/cleaned.csv")
+def cleaned_csv(upload_id):
+    """The cleaned upload with every model feature, for checking or the report."""
+    store_type = request.args.get("store_type", "a")
+    if store_type not in predict.STORE_TYPE_OPTIONS:
+        store_type = "a"
+    try:
+        distance = max(0.0, float(request.args.get("distance", 0)))
+    except ValueError:
+        distance = 0.0
+    promo2 = 1 if request.args.get("promo2") == "1" else 0
+    table = upload_data.cleaned_feature_table(upload_id, request.args.get("store", "all"),
+                                              store_type, distance, promo2)
+    if table is None:
+        return jsonify({"error": "This upload has expired. Upload the file again."}), 404
+    return Response(table.to_csv(index=False), mimetype="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=cleaned_sales_with_features.csv"})
+
+
+@app.errorhandler(413)
+def too_large(_):
+    return jsonify({"error": "The file is larger than 20 MB."}), 413
 
 
 def parse_iso_date(value):
@@ -105,12 +149,6 @@ def validate_inputs(data):
     if error:
         return None, error
 
-    label = data.get("state_holiday_label")
-    if not isinstance(label, str) or label not in predict.STATE_HOLIDAY_OPTIONS:
-        options = ", ".join(predict.STATE_HOLIDAY_OPTIONS)
-        return None, f"state_holiday_label must be one of: {options}."
-    if state_holiday_dates and label == "None":
-        return None, "choose a state holiday type when state_holiday_dates is given"
 
     # Optional: a real store (history + store facts) or the user's own recent averages
     store_id = data.get("store_id")
@@ -129,9 +167,40 @@ def validate_inputs(data):
     if store_id is not None and (recent_avg_7 is not None or recent_avg_30 is not None):
         return None, "Choose a store or type your own average sales, not both"
 
+    # Optional: the user's own uploaded sales file (from /upload)
+    upload_series = None
+    upload_id = data.get("upload_id")
+    if upload_id is not None:
+        upload_store = data.get("upload_store", "all")
+        if not isinstance(upload_id, str) or not isinstance(upload_store, str):
+            return None, "upload_id and upload_store must be text"
+        upload_series = upload_data.get_series(upload_id, upload_store)
+        if upload_series is None:
+            return None, "The uploaded file has expired (the server was restarted). Please upload it again."
+        if store_id is not None or recent_avg_7 is not None or recent_avg_30 is not None:
+            return None, "Use one sales source: a store, your own file, or typed averages"
+        if start_date is None:
+            return None, "start_date is required when a file is uploaded"
+
+    # State holiday: a Rossmann type, or one of the holidays in the uploaded file
+    label = data.get("state_holiday_label")
+    file_holidays = (upload_series or {}).get("custom_holidays") or {}
+    if not isinstance(label, str) or (label not in predict.STATE_HOLIDAY_OPTIONS and label not in file_holidays):
+        options = ", ".join(list(predict.STATE_HOLIDAY_OPTIONS) + list(file_holidays))
+        return None, f"state_holiday_label must be one of: {options}."
+    if state_holiday_dates and label == "None":
+        return None, "choose a state holiday type when state_holiday_dates is given"
+
     replay_actual = data.get("replay_actual", False)
     if not isinstance(replay_actual, bool):
         return None, "replay_actual must be true or false"
+
+    # Fine-tune the model on the uploaded file (only with an upload)
+    fine_tune = data.get("fine_tune", False)
+    if not isinstance(fine_tune, bool):
+        return None, "fine_tune must be true or false"
+    if fine_tune and upload_series is None:
+        return None, "fine_tune needs an uploaded sales file"
 
     # With a real store, its own type and competition distance are used, so the
     # dashboard values are only checked for the generic (no store) case.
@@ -160,6 +229,9 @@ def validate_inputs(data):
         "recent_avg_7": recent_avg_7,
         "recent_avg_30": recent_avg_30,
         "replay_actual": replay_actual,
+        "upload_series": upload_series,
+        "fine_tune": fine_tune,
+        "upload_id": upload_id,
     }
     return cleaned, None
 
@@ -172,7 +244,18 @@ def forecast():
         return jsonify({"error": error}), 400
 
     try:
+        fine_tune = cleaned.pop("fine_tune")
+        upload_id = cleaned.pop("upload_id")
+        fine_tune_info = None
+        if fine_tune:
+            start = cleaned["start_date"]
+            model, fine_tune_info = upload_data.fine_tuned_model(
+                upload_id, start, cleaned["store_type"], cleaned["competition_distance"], cleaned["promo2"])
+            cleaned["model"] = model
         result = predict.generate_forecast(**cleaned)
+        result["fine_tune"] = fine_tune_info
+    except upload_data.UploadError as e:
+        return jsonify({"error": str(e)}), 400
     except Exception:
         app.logger.exception("Forecast generation failed")
         return jsonify({

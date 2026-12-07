@@ -21,16 +21,57 @@
         <!-- Container 1: scenario inputs -->
         <section class="panel" id="input-panel">
             <h2>Scenario Settings</h2>
-            <p class="scope-note">
-                Built for the stores of one retail franchise (the Rossmann drugstore chain). It learned
-                this chain's store types, promotions and opening rules, so forecasts for other
-                retailers are not validated. Choose a store to use its own sales history: that is
-                where the forecast is most accurate.
-            </p>
+            <!-- Instructions: every description is here, before the inputs -->
+            <details class="instructions" open>
+                <summary>How to use</summary>
+                <p class="scope">
+                    Built for the stores of one retail franchise (the Rossmann drugstore chain). It learned
+                    this chain's store types, promotions and opening rules, so forecasts for other
+                    retailers are not validated.
+                </p>
+                <ol>
+                    <li><b>Choose the sales history</b> the forecast starts from (one of these):
+                        <ul>
+                            <li><b>Store:</b> a Rossmann store's real sales. This is the most accurate, and it
+                                also fills in the store's type, competition distance and campaign.</li>
+                            <li><b>Recent sales:</b> your average daily sales for the last 7 and/or the last
+                                30 days. Either one is enough.</li>
+                            <li><b>Upload a file:</b> CSV, Excel or JSON with a <b>Date</b> and a <b>Sales</b>
+                                column (one row per day or per sale). Optional columns: Store (several stores
+                                are fine), Store Type (your own names, e.g. Cafe, Drive-thru), Holiday (your own
+                                holiday names) and Promo. The file is cleaned and the missing model features
+                                are calculated for you.</li>
+                            <li><b>None of these:</b> a generic store that starts from the chain-wide average
+                                (the least accurate).</li>
+                        </ul>
+                    </li>
+                    <li><b>Set the Forecast Period</b> (7, 14 or 30 days) and the <b>Start Date</b>.</li>
+                    <li><b>Build the scenario:</b> switch on Promo or School Holiday, or choose a State Holiday
+                        type, then click the days in the calendar that appears. Continuous campaign applies to
+                        the whole period.
+                        <ul>
+                            <li id="rossmann-holiday-hint">Most Rossmann stores close on state holidays, so a state
+                                holiday forecasts a store that stays open.</li>
+                        </ul>
+                    </li>
+                    <li><b>Store Type and Competition Distance:</b> choose the type that matches your store; if
+                        you are unsure, keep Type A. Almost every store is closed on Sundays except Type B, which
+                        has few stores in the training data, so its forecast is less reliable. Competition
+                        Distance is the distance in metres to the nearest competitor.</li>
+                    <li><b>Optional, with a store or a file:</b> <i>Test accuracy</i> forecasts a past period
+                        with its real promos and holidays (Promo, State Holiday and School Holiday are then
+                        locked) and scores it against the real sales. <i>Fine-tune</i> (file only) teaches
+                        the model your file's own patterns from the days before the start date.</li>
+                    <li>Click <b>Generate Forecast</b>. On the history chart, click the marked highest and
+                        lowest days to see why sales were high or low.</li>
+                </ol>
+            </details>
 
             <div class="form-grid">
 
-                <!-- Sales input: a real store's history, or the user's own sales file -->
+                <!-- Sales input: a real store's history, typed averages, or the user's own
+                     sales file. One full-width row, top-aligned, so the three line up -->
+                <div class="source-grid">
                 <div class="field">
                     <label for="store-select">Store (sales history)</label>
                     <select id="store-select">
@@ -44,15 +85,34 @@
                         <input type="number" id="avg-7" min="1" step="1" placeholder="Last 7 days">
                         <input type="number" id="avg-30" min="1" step="1" placeholder="Last 30 days">
                     </div>
-                    <p class="hint">Either one is enough. The forecast starts from this sales level.</p>
                 </div>
+
+                <div class="field upload-field" id="upload-field">
+                    <label for="upload-input">Or upload your own sales file</label>
+                    <div class="upload-row">
+                        <input type="file" id="upload-input" accept=".csv,.txt,.xlsx,.xls,.json">
+                        <button type="button" id="upload-clear" class="link-button" hidden>Remove file</button>
+                    </div>
+                </div>
+
+                </div>
+
+                <div class="upload-report" id="upload-report" hidden aria-live="polite"></div>
 
                 <p class="store-info" id="store-info" hidden></p>
 
                 <label class="toggle-row" id="replay-row" hidden>
-                    <span class="toggle-label">Test accuracy: use the real promos and holidays of this period (Promo, Holiday and School Holiday are then locked)</span>
+                    <span class="toggle-label">Test accuracy (past period)</span>
                     <span class="switch">
                         <input type="checkbox" id="replay">
+                        <span class="track"></span>
+                    </span>
+                </label>
+
+                <label class="toggle-row" id="finetune-row" hidden>
+                    <span class="toggle-label">Fine-tune the model on this file</span>
+                    <span class="switch">
+                        <input type="checkbox" id="fine-tune">
                         <span class="track"></span>
                     </span>
                 </label>
@@ -95,6 +155,7 @@
                         <option value="Easter">Easter</option>
                         <option value="Christmas">Christmas</option>
                     </select>
+                    <p class="hint" id="holiday-note" hidden></p>
                 </div>
 
                 <div class="field">
@@ -154,7 +215,6 @@
                     </div>
                     <div class="calendar" role="group" aria-label="Pick the state holiday dates"></div>
                     <p class="promo-count" aria-live="polite"></p>
-                    <p class="hint">In the data most stores are closed on state holidays, so this forecasts a store that stays open.</p>
                 </div>
 
                 <!-- School holiday days: shown while School Holiday is ON -->
@@ -174,13 +234,6 @@
 
             </div>
 
-            <p class="form-note" id="form-note">
-                Store Type: choose the store model that matches your store. If you are
-                unsure, keep Type A. Almost every store is closed on Sundays except
-                Type B. Type B has few stores in the training data, so its forecast
-                is less reliable. Choosing a store above fills in its real type,
-                competition distance and campaign settings.
-            </p>
 
             <button id="forecast-button" class="primary-button">Generate Forecast</button>
             <p id="error-message" class="error"></p>
@@ -216,6 +269,12 @@
             <div class="chart-block">
                 <div id="history-chart" class="chart tall"></div>
             </div>
+            <p class="hint why-hint" id="why-hint" hidden>
+                Click the marked <b>highest</b> and <b>lowest</b> days (or any day on the actual or
+                predicted line) to see why sales were high or low that day.
+            </p>
+            <div class="why-panel" id="why-panel" hidden aria-live="polite"></div>
+            <p class="badge" id="finetune-badge" hidden></p>
             <p class="badge" id="accuracy-badge" hidden></p>
             <div class="cards" id="accuracy-cards" hidden>
                 <div class="card">
