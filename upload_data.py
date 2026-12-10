@@ -69,9 +69,9 @@ class UploadError(ValueError):
     """A problem with the file that the user can fix (shown to them as-is)."""
 
 
-# ---------------------------------------------------------------------------
-# Reading
-# ---------------------------------------------------------------------------
+
+# Reading the file 
+
 def _normalise(name):
     return re.sub(r"[\s_\-\.]+", "", str(name).strip().lower())
 
@@ -84,7 +84,6 @@ def _read_table(filename, raw_bytes):
     try:
         if ext in (".csv", ".txt"):
             text = raw_bytes.decode("utf-8-sig", errors="replace")
-            # Let pandas guess the separator (comma, semicolon, tab ...)
             return pd.read_csv(io.StringIO(text), sep=None, engine="python", dtype=str)
         if ext in (".xlsx", ".xls"):
             return pd.read_excel(buffer)
@@ -115,9 +114,9 @@ def _find_columns(df):
     return found
 
 
-# ---------------------------------------------------------------------------
+
 # Value parsers
-# ---------------------------------------------------------------------------
+
 def _parse_dates(col):
     """Pick the date format that reads the most rows (so 03/04/2024 is read
     consistently as one format for the whole file)."""
@@ -179,9 +178,9 @@ def _parse_state_holiday(col):
     return code, names
 
 
-# ---------------------------------------------------------------------------
+
 # Cleaning
-# ---------------------------------------------------------------------------
+
 def _clean(df, columns):
     report_steps = []
 
@@ -518,9 +517,9 @@ def get_series(upload_id, store_key):
     return entry["stores"][store_key]["series"]
 
 
-# ---------------------------------------------------------------------------
+
 # Export: the cleaned table with every model feature
-# ---------------------------------------------------------------------------
+
 def _feature_rows(series, store_type, competition_distance, promo2, until=None):
     """The cleaned open days of one store with all 21 model features, exactly
     as the model receives them (categories encoded). Lags and rolling means

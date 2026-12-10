@@ -332,9 +332,8 @@ def explain_actual_day(series, stats, idx):
     }
 
 
-# ---------------------------------------------------------------------------
+
 # Illustrative filler for the gap between the data and the forecast
-# ---------------------------------------------------------------------------
 # Rossmann data ends on 2015-07-31, so a forecast that starts in 2026 leaves a
 # gap of many years on the chart. The filler gives the chart a short, realistic
 # run-up to the forecast. It is ONLY drawn on the chart: it is built after the
