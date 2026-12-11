@@ -587,8 +587,8 @@ def fine_tuned_model(upload_id, start_date, store_type, competition_distance, pr
     data = pd.concat(frames, ignore_index=True)
     if len(data) < predict2.FINE_TUNE_MIN_ROWS:
         raise UploadError(f"Fine-tuning needs at least {predict2.FINE_TUNE_MIN_ROWS} trading days before the "
-                          f"start date; the file has {len(data)}. Choose a later start date or switch "
-                          "fine-tuning off.")
+                f"start date; the file has {len(data)}. Choose a later start date or switch "
+                        "fine-tuning off.")
     data["Date"] = pd.to_datetime(data["Date"])
     model, info = predict2.fine_tune(data)
     info["stores"] = len(entry["stores"])
